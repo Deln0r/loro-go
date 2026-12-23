@@ -2,6 +2,7 @@ package loro
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
 )
 
@@ -10,7 +11,8 @@ import (
 // after an edit, so that a blob's changes may wait for each other, be
 // trimmed and be merged into the change store. An import either fails or
 // leaves a document that reads, edits, marks, moves, nests containers and
-// exports without panicking, and whose export another Document imports.
+// exports without panicking, whose handles and JSON agree, and whose export
+// another Document imports to the same JSON.
 func FuzzDocumentImport(f *testing.F) {
 	seedFuzz(f, ".update.bin")
 	seedFuzz(f, ".snapshot.bin")
@@ -54,11 +56,88 @@ func FuzzDocumentImport(f *testing.F) {
 			if err != nil {
 				t.Fatalf("export after a successful import: %v", err)
 			}
-			if err := NewDocument(10).Import(out); err != nil && !lamportsTie(out) {
-				t.Fatalf("a Document refuses another's export: %v", err)
+			want, err := d.JSON()
+			if err != nil {
+				t.Fatalf("JSON after an export: %v", err)
+			}
+			twoKinds, forged := rootsOfTwoKinds(d), lamportsForged(out)
+			fuzzHandlesAgree(t, d, want, twoKinds)
+			again := NewDocument(10)
+			if err := again.Import(out); err != nil {
+				excused := lamportsTie(out) && strings.Contains(err.Error(), "skips counters") ||
+					forged && strings.Contains(err.Error(), "had not seen")
+				if !excused {
+					t.Fatalf("a Document refuses another's export: %v", err)
+				}
+				continue
+			}
+			got, err := again.JSON()
+			if err != nil {
+				t.Fatalf("JSON of a Document that imported another's export: %v", err)
+			}
+			if !forged && !lamportsTie(out) && !sameRoots(want, got, twoKinds) {
+				t.Fatalf("a Document reads another's export as\n%v\nnot\n%v", got, want)
 			}
 		}
 	})
+}
+
+// sameRoots compares two documents' JSON, less the roots to skip. A root
+// that is there and empty is the same as one that is not: a document also
+// shows the roots a snapshot or a handle named without an op, and an export
+// carries only ops.
+func sameRoots(a, b map[string]any, skip map[string]bool) bool {
+	cost := 0
+	for name, v := range a {
+		w, ok := b[name]
+		if !skip[name] && (ok && !sameValue(v, w, &cost) || !ok && !emptyRoot(v)) {
+			return false
+		}
+	}
+	for name, w := range b {
+		if _, ok := a[name]; !skip[name] && !ok && !emptyRoot(w) {
+			return false
+		}
+	}
+	return true
+}
+
+// rootsOfTwoKinds lists the names d has roots of different kinds under. The
+// JSON has room for one of them, which a document picks by the order it met
+// them in, in loro as here, and an import need not meet them in the order the
+// edits did (testdata/fuzz/FuzzDocumentImport/fa7644a336364c24), nor at all
+// when a change that waits for its deps named one (023e267075fdee95).
+func rootsOfTwoKinds(d *Document) map[string]bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	kinds := map[string]ContainerKind{}
+	two := map[string]bool{}
+	note := func(k contKey) {
+		if !k.root {
+			return
+		}
+		if kind, ok := kinds[k.name]; ok && kind != k.kind {
+			two[k.name] = true
+		}
+		kinds[k.name] = k.kind
+	}
+	for k := range d.acquired {
+		note(k)
+	}
+	for k := range d.registered {
+		note(k)
+	}
+	return two
+}
+
+func emptyRoot(v any) bool {
+	switch x := v.(type) {
+	case []any:
+		return len(x) == 0
+	case map[string]any:
+		return len(x) == 0
+	}
+	return v == "" || v == int64(0) || v == 0.0
 }
 
 // lamportsTie reports whether a blob holds a change that starts at or below
@@ -79,6 +158,38 @@ func lamportsTie(blob []byte) bool {
 			return true
 		}
 		last[c.ID.Peer] = c.Lamport + changeEnd(c) - c.ID.Counter
+	}
+	return false
+}
+
+// lamportsForged reports whether a blob holds a change whose lamport is not
+// one past the highest it depends on. A change that waited for its deps
+// keeps the lamport its author declared, in loro as here, but the import
+// that reads the document's export back computes it from the deps. A
+// MovableList element is named by its insert's lamport, so a move or a set
+// of one that moved to another lamport names nothing there, and loro-crdt
+// refuses its own export of such a history too.
+func lamportsForged(blob []byte) bool {
+	u, err := DecodeUpdates(blob)
+	if err != nil {
+		return false
+	}
+	byPeer := map[uint64][]Change{}
+	for _, c := range u.Changes {
+		byPeer[c.ID.Peer] = append(byPeer[c.ID.Peer], c)
+	}
+	for _, c := range u.Changes {
+		lam := int64(0)
+		for _, dep := range c.Deps {
+			for _, on := range byPeer[dep.Peer] {
+				if on.ID.Counter <= dep.Counter && dep.Counter < changeEnd(on) {
+					lam = max(lam, on.Lamport+dep.Counter-on.ID.Counter+1)
+				}
+			}
+		}
+		if c.Lamport != lam {
+			return true
+		}
 	}
 	return false
 }
@@ -138,6 +249,49 @@ func fuzzStructures(t *testing.T, d *Document) {
 	if _, err := d.JSON(); err != nil {
 		t.Fatalf("JSON after structure edits: %v", err)
 	}
+}
+
+// fuzzHandlesAgree holds what the root handles read, from the indexes their
+// edits keep, to the document's JSON, which is merged from the ops: the plain
+// items of the MovableList and every node of the tree. It leaves out the roots
+// to skip, where the JSON may show another kind.
+func fuzzHandlesAgree(t *testing.T, d *Document, state map[string]any, skip map[string]bool) {
+	if list, ok := state["ml"].([]any); ok && !skip["ml"] {
+		ml, cost := d.MovableList("ml"), 0
+		if ml.Len() != len(list) {
+			t.Fatalf("MovableList has %d elements, its JSON %d", ml.Len(), len(list))
+		}
+		for i, want := range list {
+			got, err := ml.Get(i)
+			id, _ := got.(string) // a container is given by its id
+			if err != nil || !sameValue(got, want, &cost) && !strings.HasPrefix(id, "cid:") {
+				t.Fatalf("MovableList has %v at %d (%v), its JSON %v", got, i, err, want)
+			}
+		}
+	}
+	nodes, ok := state["tr"].([]any)
+	if !ok || skip["tr"] {
+		return
+	}
+	tr := d.Tree("tr")
+	var level func(parent TreeID, nodes []any)
+	level = func(parent TreeID, nodes []any) {
+		ids, err := tr.Children(parent)
+		if err != nil {
+			t.Fatalf("children of %s: %v", parent, err)
+		}
+		if len(ids) != len(nodes) {
+			t.Fatalf("Tree has %d nodes under %s, its JSON %d", len(ids), parent, len(nodes))
+		}
+		for i, n := range nodes {
+			node := n.(map[string]any)
+			if node["id"] != ids[i].String() {
+				t.Fatalf("Tree has %s under %s at %d, its JSON %v", ids[i], parent, i, node["id"])
+			}
+			level(ids[i], node["children"].([]any))
+		}
+	}
+	level(TreeRoot, nodes)
 }
 
 // fuzzEdit makes one edit through container c, whatever its kind, and

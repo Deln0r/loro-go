@@ -25,7 +25,8 @@ const seqVersionCacheLimit = 1 << 22
 // author saw an error rather than something to clamp: a Document holds
 // every change's whole causal past, so such a position is one loro refuses
 // too ("list diff retains 1000 items but state only has 0",
-// state/list_state.rs:585).
+// state/list_state.rs:585). So is a move or a set of a MovableList element
+// its author had not seen.
 type seqWork struct {
 	steps, limit int
 	strict       bool
@@ -235,6 +236,7 @@ type seqNode struct {
 // element names it by the set's id, not by the element's.
 type movElem struct {
 	key         ListElem // the element's name: its creator and lamport
+	id          ID       // the atom that inserted it
 	value       any
 	valueWriter writer
 	valueID     ID
@@ -352,13 +354,17 @@ func (s *seqState) apply(op Op, all bool, past pastView, byPosition bool) error 
 	case change.VKListMove:
 		return s.move(op, all, past)
 	case change.VKListSet:
-		if set, ok := op.Value.(ListSetValue); ok {
-			if e := s.elems[set.Elem]; e != nil {
-				if w := (writer{op.Lamport, op.Peer}); w.after(e.valueWriter) {
-					e.value, e.valueWriter = set.Value, w
-					e.valueID, e.valueSet = ID{Peer: op.Peer, Counter: op.Counter}, true
-				}
-			}
+		set, ok := op.Value.(ListSetValue)
+		if !ok {
+			return nil
+		}
+		e, err := s.elem(op, set.Elem, all, past)
+		if e == nil {
+			return err
+		}
+		if w := (writer{op.Lamport, op.Peer}); w.after(e.valueWriter) {
+			e.value, e.valueWriter = set.Value, w
+			e.valueID, e.valueSet = ID{Peer: op.Peer, Counter: op.Counter}, true
 		}
 		return nil
 	default:
@@ -370,12 +376,30 @@ func (s *seqState) apply(op Op, all bool, past pastView, byPosition bool) error 
 		for k, n := range run {
 			w := writer{op.Lamport + int64(k), op.Peer}
 			key := ListElem{Peer: op.Peer, Lamport: w.lamport}
-			e := &movElem{key: key, value: items[k], valueWriter: w, valueID: ID{Peer: op.Peer, Counter: n.counter}, pos: n, posWriter: w}
+			id := ID{Peer: op.Peer, Counter: n.counter}
+			e := &movElem{key: key, id: id, value: items[k], valueWriter: w, valueID: id, pos: n, posWriter: w}
 			n.elem, n.value = e, nil
 			s.elems[key] = e
 		}
 		return nil
 	}
+}
+
+// elem returns the MovableList element that op, a move or a set, names. In a
+// strict merge one that no insert of a lower lamport made, or that op's author
+// had not seen, is an error, as loro refuses to import such an op (oplog.rs:1465
+// is_visible_movable_list_elem). Otherwise an element the input does not have is
+// nil, and the op is skipped.
+func (s *seqState) elem(op Op, name ListElem, all bool, past pastView) (*movElem, error) {
+	e := s.elems[name]
+	if !s.work.strict {
+		return e, nil
+	}
+	if e == nil || name.Lamport >= op.Lamport || !all && !past.has(e.id.Peer, e.id.Counter) {
+		return nil, fmt.Errorf("loro: op %d@%d in %s targets the element of lamport %d of peer %d, which its author had not seen",
+			op.Counter, op.Peer, keyOf(op), name.Lamport, name.Peer)
+	}
+	return e, nil
 }
 
 // move applies a MovableList move the way loro does: the position at index
@@ -388,9 +412,9 @@ func (s *seqState) move(op Op, all bool, past pastView) error {
 	if !ok {
 		return nil
 	}
-	e := s.elems[le]
+	e, err := s.elem(op, le, all, past)
 	if e == nil {
-		return nil
+		return err
 	}
 	src, err := s.nthVisible(op.MoveFrom, all, past)
 	if err != nil {

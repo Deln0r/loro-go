@@ -8,8 +8,8 @@
 // importer cannot show them), and must agree with a fresh document that
 // imported loro's export on state, version and whole history. The
 // histories a Document refuses, written to testdata/go_out/document_refused
-// (an op past what its author saw, a change that skips counters), must be
-// refused by loro-crdt too. Exits non-zero on any mismatch.
+// (an op past what its author saw, a MovableList element it had not seen, a
+// change that skips counters), must be refused by loro-crdt too. Exits non-zero on any mismatch.
 import { LoroDoc } from "loro-crdt/nodejs";
 import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 	"sync"
@@ -507,6 +508,47 @@ func pastViewBlobs(t testing.TB) map[string][]byte {
 	return out
 }
 
+// unseenElementBlobs are histories in which a move or a set names a
+// MovableList element that no insert made, or that its author had not seen.
+// loro-crdt refuses each ("which is not in the list's causal history",
+// oplog.rs:1465 is_visible_movable_list_elem).
+func unseenElementBlobs(t testing.TB) map[string][]byte {
+	t.Helper()
+	op := func(peer uint64, ctr, lamport int64, vk change.ValueKind, n int64, v any) Op {
+		return Op{Container: "ml", IsRoot: true, Kind: change.CMovableList, VKind: vk, Len: n, Value: v, Peer: peer, Counter: ctr, Lamport: lamport}
+	}
+	insert := func(peer uint64) Op {
+		return op(peer, 0, 0, change.VKLoroValue, 2, []any{int64(1), int64(2)})
+	}
+	set := func(peer uint64, elem ListElem) Op {
+		return op(peer, 2, 2, change.VKListSet, 1, ListSetValue{Elem: elem, Value: int64(3)})
+	}
+	move := func(peer uint64, elem ListElem) Op {
+		return op(peer, 2, 2, change.VKListMove, 1, elem)
+	}
+	one := func(ops ...Op) []Change { return []Change{{ID: ID{Peer: ops[0].Peer}, Ops: ops}} }
+	out := map[string][]byte{}
+	for name, changes := range map[string][]Change{
+		"movable_set_of_no_element":  one(insert(7), set(7, ListElem{Peer: 7, Lamport: 5})),
+		"movable_move_of_no_element": one(insert(7), move(7, ListElem{Peer: 9, Lamport: 0})),
+		"movable_set_unseen":         append(one(insert(7)), one(insert(8), set(8, ListElem{Peer: 7, Lamport: 1}))...),
+		"movable_move_unseen":        append(one(insert(7)), one(insert(8), move(8, ListElem{Peer: 7, Lamport: 1}))...),
+		// An element of the set's own lamport, by a change of its peer that
+		// the set's does not depend on.
+		"movable_set_of_own_lamport": {
+			{ID: ID{Peer: 7}, Ops: []Op{op(7, 0, 0, change.VKLoroValue, 1, []any{int64(1)})}},
+			{ID: ID{Peer: 7, Counter: 1}, Ops: []Op{op(7, 1, 0, change.VKListSet, 1, ListSetValue{Elem: ListElem{Peer: 7}, Value: int64(3)})}},
+		},
+	} {
+		blob, err := EncodeUpdates(&Updates{Changes: changes})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		out[name] = blob
+	}
+	return out
+}
+
 // skippedCounterBlob is a change at counter 2 of peer 7 with no deps, so
 // what it depends on is there but 1@7 is not: it skips counters of its
 // peer, and loro refuses it (oplog/known_history.rs:150).
@@ -545,6 +587,7 @@ func TestImportRefusesSkippedCounters(t *testing.T) {
 func refusedBlobs(t testing.TB) map[string][]byte {
 	t.Helper()
 	out := pastViewBlobs(t)
+	maps.Copy(out, unseenElementBlobs(t))
 	out["skipped_counter"] = skippedCounterBlob(t)
 	return out
 }
@@ -555,29 +598,7 @@ func refusedBlobs(t testing.TB) map[string][]byte {
 // MergeState keeps clamping such positions.
 func TestImportRefusesPositionsPastTheView(t *testing.T) {
 	for name, blob := range pastViewBlobs(t) {
-		d := NewDocument(1)
-		if err := d.Text("keep").Insert(0, "hi"); err != nil {
-			t.Fatal(err)
-		}
-		before, _ := d.ExportUpdates()
-		beforeJSON, _ := d.JSON()
-		err := d.Import(blob)
-		if err == nil || !strings.Contains(err.Error(), "its author saw") {
-			t.Errorf("%s: %v", name, err)
-			continue
-		}
-		after, _ := d.ExportUpdates()
-		afterJSON, _ := d.JSON()
-		if !bytes.Equal(before, after) || fmt.Sprint(beforeJSON) != fmt.Sprint(afterJSON) {
-			t.Errorf("%s: a refused import changed the document: %v", name, afterJSON)
-		}
-		u, err := DecodeUpdates(blob)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := MergeState(u); err != nil {
-			t.Errorf("%s: MergeState no longer clamps: %v", name, err)
-		}
+		refusedOnlyByDocument(t, name, blob, "its author saw")
 	}
 	// The same ops within the view import.
 	ok, err := EncodeUpdates(&Updates{Changes: []Change{{ID: ID{Peer: 7}, Ops: []Op{
@@ -588,6 +609,45 @@ func TestImportRefusesPositionsPastTheView(t *testing.T) {
 	}
 	if err := NewDocument(1).Import(ok); err != nil {
 		t.Errorf("a list insert at 0: %v", err)
+	}
+}
+
+// TestImportRefusesUnseenElements does the same for moves and sets of a
+// MovableList element their author had not seen, which MergeState, whose
+// input may lack part of the history, does not refuse.
+func TestImportRefusesUnseenElements(t *testing.T) {
+	for name, blob := range unseenElementBlobs(t) {
+		refusedOnlyByDocument(t, name, blob, "its author had not seen")
+	}
+}
+
+// refusedOnlyByDocument imports a blob into a Document, which has to refuse
+// it with an error that says why and stay as it was, and merges it with
+// MergeState, which has to take it.
+func refusedOnlyByDocument(t *testing.T, name string, blob []byte, why string) {
+	t.Helper()
+	d := NewDocument(1)
+	if err := d.Text("keep").Insert(0, "hi"); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := d.ExportUpdates()
+	beforeJSON, _ := d.JSON()
+	err := d.Import(blob)
+	if err == nil || !strings.Contains(err.Error(), why) {
+		t.Errorf("%s: %v", name, err)
+		return
+	}
+	after, _ := d.ExportUpdates()
+	afterJSON, _ := d.JSON()
+	if !bytes.Equal(before, after) || fmt.Sprint(beforeJSON) != fmt.Sprint(afterJSON) {
+		t.Errorf("%s: a refused import changed the document: %v", name, afterJSON)
+	}
+	u, err := DecodeUpdates(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MergeState(u); err != nil {
+		t.Errorf("%s: MergeState refuses it too: %v", name, err)
 	}
 }
 

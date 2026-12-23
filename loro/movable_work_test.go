@@ -73,3 +73,49 @@ func TestMovableListCallsDoNotScanPositions(t *testing.T) {
 		t.Errorf("rebuilt per call: %d index steps for %d calls", steps, 2*small)
 	}
 }
+
+// TestMovableListOfflineDeletesStayCheap: a peer deletes items far apart while
+// another edits something else. The deletes cannot fold and are merged into a
+// view that is not the newest, and each is still found by its id, not by a
+// walk to its position: 10000 of them in a list of 40000 items would then pass
+// the merge's step limit and could never be imported.
+func TestMovableListOfflineDeletesStayCheap(t *testing.T) {
+	const n = 4000
+	base, a, b := NewDocument(1), NewDocument(2), NewDocument(3)
+	items := make([]any, n)
+	for i := range items {
+		items[i] = int64(i)
+	}
+	if err := base.MovableList("ml").Insert(0, items...); err != nil {
+		t.Fatal(err)
+	}
+	blob, err := base.ExportUpdates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []*Document{a, b} {
+		if err := d.Import(blob); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.Map("m").Set("k", 1); err != nil {
+		t.Fatal(err)
+	}
+	for i := n - 1; i > n/2; i -= 2 {
+		if err := b.MovableList("ml").Delete(i, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if blob, err = b.ExportUpdates(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Import(blob); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.MovableList("ml").Len(); got != n-n/4 {
+		t.Errorf("%d items left, want %d", got, n-n/4)
+	}
+	if steps := a.st.work.total; steps > 10*n {
+		t.Errorf("the merge took %d steps for %d items and %d deletes", steps, n, n/4)
+	}
+}

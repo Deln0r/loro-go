@@ -365,6 +365,62 @@ func TestTreeAccessors(t *testing.T) {
 	}
 }
 
+// TestTreeSiblingsOfOneLamport places siblings at one index by two changes of
+// one peer that have one lamport, as a hostile peer can write them: the second
+// does not depend on the first. The counter orders them, the same way for the
+// tree's handles and its JSON, so each can be found and moved.
+func TestTreeSiblingsOfOneLamport(t *testing.T) {
+	const n = 12
+	var changes []Change
+	var want []string
+	for i := range int64(n) {
+		id := TreeID{Peer: 1, Counter: i}
+		want = append(want, id.String())
+		changes = append(changes, Change{ID: ID{Peer: 1, Counter: i}, Ops: []Op{{
+			Container: "tr", IsRoot: true, Kind: change.CTree, VKind: change.VKRawTreeMove, Len: 1,
+			Peer: 1, Counter: i, Value: TreeNode{ID: id.String(), FI: "80"},
+		}}})
+	}
+	blob, err := EncodeUpdates(&Updates{Changes: changes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := NewDocument(2)
+	if err := d.Import(blob); err != nil {
+		t.Fatal(err)
+	}
+	tr := d.Tree("tr")
+	order := func() (handles, state []string) {
+		ids, err := tr.Children(TreeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range ids {
+			handles = append(handles, id.String())
+		}
+		m, err := d.JSON()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, node := range m["tr"].([]any) {
+			state = append(state, node.(map[string]any)["id"].(string))
+		}
+		return handles, state
+	}
+	if handles, state := order(); !slices.Equal(handles, want) || !slices.Equal(state, want) {
+		t.Fatalf("order\n%v by the handles\n%v in the JSON, want\n%v", handles, state, want)
+	}
+	for i := range int64(n) {
+		if err := tr.Move(TreeID{Peer: 1, Counter: i}, TreeRoot, n-1); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want[1:], want[0])
+		if handles, state := order(); !slices.Equal(handles, want) || !slices.Equal(state, want) {
+			t.Fatalf("after move %d: order\n%v by the handles\n%v in the JSON, want\n%v", i, handles, state, want)
+		}
+	}
+}
+
 // TestAtomsCompareWholeMapValues: the harness splits a text insert into
 // characters and a list insert into items, one atom each, but a map value
 // is one atom whatever it holds. Splitting it compared a string by its

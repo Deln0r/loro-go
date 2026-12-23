@@ -1747,5 +1747,78 @@ addStruct("typed_roots_after_snapshot", [1, 2, 3], (s) => {
   s.import(2, s.export(0));
 });
 
+// Histories no editing API makes, written as loro's JSON updates, which
+// check no more than an import does. loro-crdt takes each, so a Document
+// has to read it and edit on top of it the same way.
+const TREE_TRASH = "2147483647@18446744073709551615"; // the id loro gives the parent of deleted nodes
+const forged = (peer, ops) => {
+  const doc = new LoroDoc();
+  let counter = 0;
+  const numbered = ops.map(({ container, ...content }) => ({ container, content, counter: counter++ }));
+  doc.importJsonUpdates({ schema_version: 1, start_version: {}, peers: null,
+    changes: [{ id: `0@${peer}`, timestamp: 0, deps: [], lamport: 0, msg: null, ops: numbered }] });
+  return doc.export({ mode: "update" });
+};
+const treeOp = (type, target, parent) => ({ container: TR, type, target, parent, fractional_index: "80" });
+
+// An op can move a node its peer has not created. When the peer then
+// creates a node under that id, the node is there already: the op moves it,
+// counted among the siblings it is put between, and the top level takes one
+// index more than a move there would. Under itself or a node below it, the
+// create is refused as a cycle and records nothing. Each peer edits alone:
+// loro-crdt panics when it has to undo such a create to merge a concurrent
+// op (diff_calc/tree.rs:254).
+addStruct("tree_create_of_moved_node", [2, 3, 4, 5, 6, 7, 8], (s) => {
+  const blob = s.external(forged(1, [
+    treeOp("create", "0@1", null),
+    ...[2, 3, 4, 5].map((p) => treeOp("move", `0@${p}`, null)),
+    treeOp("move", "0@6", "0@1"),
+    treeOp("move", "7@6", "0@6"),
+  ]));
+  for (const p of [0, 1, 2, 3, 4]) s.import(p, blob);
+  s.check();
+  X.create(s, 0, TR, null, 0);
+  X.create(s, 1, TR, null, 2);
+  X.create(s, 2, TR, null, 5);
+  X.create(s, 3, TR, "0@1", 1);
+  X.create(s, 4, TR, "0@6", 0);
+  X.create(s, 4, TR, "7@6", 0);
+  X.create(s, 4, TR, null, 1);
+  X.create(s, 1, TR, null, 3);
+  s.import(5, s.export(1));
+  s.import(6, s.export(2));
+  s.check();
+  X.create(s, 5, TR, null, 1);
+});
+
+// An op can move a node named as the parent of deleted nodes. A parent of
+// that name is still the trash, so what is moved there is deleted, whatever
+// the node itself hangs under, and no node can be created there.
+addStruct("tree_node_named_as_trash", [2, 3], (s) => {
+  s.import(0, s.external(forged(1, [
+    treeOp("create", "0@1", null),
+    treeOp("create", "1@1", null),
+    treeOp("create", "2@1", "1@1"),
+    treeOp("move", TREE_TRASH, "0@1"),
+    treeOp("move", "0@1", TREE_TRASH),
+    treeOp("move", "1@1", "0@1"),
+    treeOp("create", "6@1", null),
+  ])));
+  s.import(1, s.external(forged(1, [
+    treeOp("create", "0@1", null),
+    treeOp("move", TREE_TRASH, null),
+    treeOp("create", "2@1", TREE_TRASH),
+    treeOp("create", "3@1", "0@1"),
+  ])));
+  s.check();
+  X.create(s, 0, TR, TREE_TRASH, 0);
+  X.move(s, 0, TR, "1@1", null, 0);
+  X.move(s, 0, TR, "6@1", "2@1", 0);
+  X.create(s, 1, TR, TREE_TRASH);
+  X.move(s, 1, TR, TREE_TRASH, "0@1", 0);
+  X.move(s, 1, TR, "3@1", TREE_TRASH, 0);
+  X.create(s, 1, TR, null, 0);
+});
+
 writeFileSync(join(outDir, "script_struct_named.json"), JSON.stringify(structNamed) + "\n");
 console.log(`script_struct_named.json: ${structNamed.length} scripts: ${structNamed.map((n) => n.name).join(", ")}`);

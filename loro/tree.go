@@ -206,8 +206,13 @@ type treePlace struct {
 	fi      string // uppercase hex
 	lamport int64
 	peer    uint64
+	counter int64
 }
 
+// before orders siblings by fractional index, then by the move that placed
+// them. A hostile peer can give two of its ops one lamport, with a change
+// that does not depend on its op before; the counter tells those apart, so
+// no two places are ever equal.
 func (a treePlace) before(b treePlace) bool {
 	if a.fi != b.fi {
 		return a.fi < b.fi
@@ -215,7 +220,10 @@ func (a treePlace) before(b treePlace) bool {
 	if a.lamport != b.lamport {
 		return a.lamport < b.lamport
 	}
-	return a.peer < b.peer
+	if a.peer != b.peer {
+		return a.peer < b.peer
+	}
+	return a.counter < b.counter
 }
 
 func (a treePlace) compare(b treePlace) int {
@@ -266,7 +274,7 @@ func (st *docState) tree(k contKey) *treeIndex {
 		if old, ok := t.nodes[n.ID]; ok {
 			t.childCount[old.parent]--
 		}
-		t.nodes[n.ID] = treePlace{parent: parent, fi: n.FI, lamport: op.Lamport, peer: op.Peer}
+		t.nodes[n.ID] = treePlace{parent: parent, fi: n.FI, lamport: op.Lamport, peer: op.Peer, counter: op.Counter}
 		t.childCount[parent]++
 	}
 	for id, p := range t.nodes {
@@ -309,7 +317,7 @@ func (t *treeIndex) applyLocal(op Op) {
 		t.childCount[old.parent]--
 		t.unlink(n.ID, old)
 	}
-	place := treePlace{parent: parent, fi: n.FI, lamport: op.Lamport, peer: op.Peer}
+	place := treePlace{parent: parent, fi: n.FI, lamport: op.Lamport, peer: op.Peer, counter: op.Counter}
 	t.nodes[n.ID] = place
 	t.childCount[parent]++
 	if parent == deletedTreeRoot {
@@ -453,6 +461,9 @@ func (t *Tree) create(st *docState, parent TreeID, index int) (TreeID, error) {
 	}
 	ti := st.tree(t.h.k)
 	pk := parentKey(parent)
+	if pk == deletedTreeRoot {
+		return TreeID{}, fmt.Errorf("loro: %s is where deleted tree nodes go, not a parent", pk)
+	}
 	if pk != "" {
 		if _, ok := ti.nodes[pk]; !ok {
 			return TreeID{}, fmt.Errorf("loro: tree node %s does not exist", pk)
@@ -460,7 +471,14 @@ func (t *Tree) create(st *docState, parent TreeID, index int) (TreeID, error) {
 	}
 	tx := d.begin()
 	target := TreeID{Peer: d.peer, Counter: tx.nextCounter}
-	ids, fis, err := t.positions(ti, target.String(), pk, index)
+	tk := target.String()
+	// The node exists already when another peer's op named it ahead of its
+	// creation, which only a hostile one does. loro then creates it all the
+	// same: the op moves it here, unless that would close a cycle.
+	if pk != "" && (pk == tk || ti.childCount[tk] > 0) && ti.isAncestor(tk, pk) {
+		return TreeID{}, fmt.Errorf("loro: creating tree node %s under %s would make it its own ancestor", tk, pk)
+	}
+	ids, fis, err := t.positions(ti, tk, pk, index, -1)
 	if err != nil {
 		return TreeID{}, err
 	}
@@ -473,20 +491,22 @@ func (t *Tree) create(st *docState, parent TreeID, index int) (TreeID, error) {
 }
 
 // positions is generate_fi_at (state/tree_state.rs:170) with jitter 0,
-// loro's default: the index for target as child number index of parent,
-// target being out of the children. When the neighbours on both sides
-// have one index, the siblings from index on that share it are given new
-// indexes too, evenly between the left one and the next different one.
-func (t *Tree) positions(ti *treeIndex, target, parent string, index int) ([]string, [][]byte, error) {
-	// The children without target, read in place: skip is target's index
-	// among them, or past the end when it is not one.
+// loro's default: the index for target as child number index of parent.
+// When the neighbours on both sides have one index, the siblings from index
+// on that share it are given new indexes too, evenly between the left one
+// and the next different one.
+//
+// skip is the child to leave out of the count, target itself when it moves
+// among its siblings (mov_with_txn takes it out first), or -1. A create
+// leaves none out, not even a target that is a child of parent already:
+// create_with_txn counts it among its own neighbours, and may so give it two
+// indexes, one as the target and one as a sibling.
+func (t *Tree) positions(ti *treeIndex, target, parent string, index, skip int) ([]string, [][]byte, error) {
 	all := ti.children[parent]
-	skip := len(all)
-	if p, ok := ti.nodes[target]; ok && p.parent == parent {
-		skip = ti.indexOf(target)
-	}
 	n := len(all)
-	if skip < len(all) {
+	if skip < 0 {
+		skip = n
+	} else {
 		n--
 	}
 	kid := func(i int) string {
@@ -545,6 +565,11 @@ func (t *Tree) place(st *docState, node, parent string, fi []byte) error {
 	if parent != "" {
 		n.HasParent, n.Parent = true, parent
 	}
+	if parent == deletedTreeRoot {
+		// Reached only when a hostile op moved a node of that name: a delete,
+		// which is stored without an index.
+		n.FI = ""
+	}
 	op.Value = n
 	return t.h.d.apply(st, op, opProv{})
 }
@@ -567,10 +592,11 @@ func (t *Tree) Move(node, parent TreeID, index int) error {
 	}
 	nk, pk := node.String(), parentKey(parent)
 	cur, exists := ti.nodes[nk]
-	n := len(ti.children[pk])
-	if exists && cur.parent == pk {
+	n, skip := len(ti.children[pk]), -1
+	if exists && cur.parent == pk && pk != deletedTreeRoot {
 		// mov_with_txn (handler/tree.rs:710): already there is no op.
-		if i := ti.indexOf(nk); i == index && !d.knocked(ruleTreeMoveInPlace) {
+		skip = ti.indexOf(nk)
+		if skip == index && !d.knocked(ruleTreeMoveInPlace) {
 			return nil
 		}
 		n--
@@ -589,7 +615,7 @@ func (t *Tree) Move(node, parent TreeID, index int) error {
 			return fmt.Errorf("loro: moving tree node %s under %s would make it its own ancestor", nk, pk)
 		}
 	}
-	ids, fis, err := t.positions(ti, nk, pk, index)
+	ids, fis, err := t.positions(ti, nk, pk, index, skip)
 	if err != nil {
 		return err
 	}

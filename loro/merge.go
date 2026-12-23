@@ -3,6 +3,7 @@ package loro
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/Deln0r/loro-go/encoding/change"
@@ -286,17 +287,7 @@ const (
 // None of the fixtures moved or deleted a node; the fuzzer found the cycle once
 // it was allowed below the checksum.
 func buildTree(ops []Op, meta func(id string, node map[string]any)) ([]any, error) {
-	type placement struct {
-		parent    string // meaningful only when hasParent
-		hasParent bool
-		fi        string
-		// lamport and peer of the move that put the node where it is. Siblings
-		// with equal fractional indices are ordered by these, as loro orders
-		// them by the idlp of the last effective move.
-		lamport int64
-		peer    uint64
-	}
-	current := map[string]placement{}
+	current := map[string]treePlace{}
 	// childCount[x] is how many nodes currently have x as their parent.
 	childCount := map[string]int{}
 	budget := treeWalkFloor + treeWalkPerMove*len(ops)
@@ -318,12 +309,17 @@ func buildTree(ops []Op, meta func(id string, node map[string]any)) ([]any, erro
 		if childCount[node] == 0 {
 			return false, nil
 		}
-		for at := parent; ; {
+		// A node can be named deletedTreeRoot, by a hostile op. Nothing is
+		// under it: a parent of that name is the deleted root, where every
+		// walk ends (TreeParentId::from, state/tree_state.rs:80). Walking on
+		// to that node's own parent could go round for ever, since a move
+		// under the deleted root is not checked for a cycle.
+		for at := parent; at != deletedTreeRoot; {
 			if at == node {
 				return true, nil
 			}
 			p, ok := current[at]
-			if !ok || !p.hasParent {
+			if !ok || p.parent == "" {
 				return false, nil
 			}
 			steps++
@@ -332,6 +328,7 @@ func buildTree(ops []Op, meta func(id string, node map[string]any)) ([]any, erro
 			}
 			at = p.parent
 		}
+		return false, nil
 	}
 
 	for _, op := range sortedOps(ops) {
@@ -342,8 +339,9 @@ func buildTree(ops []Op, meta func(id string, node map[string]any)) ([]any, erro
 		if !ok {
 			continue
 		}
-		if n.HasParent && n.Parent != deletedTreeRoot {
-			cyclic, err := wouldCycle(n.ID, n.Parent)
+		parent := treeParentOf(n)
+		if parent != "" && parent != deletedTreeRoot {
+			cyclic, err := wouldCycle(n.ID, parent)
 			if err != nil {
 				return nil, err
 			}
@@ -351,53 +349,42 @@ func buildTree(ops []Op, meta func(id string, node map[string]any)) ([]any, erro
 				continue
 			}
 		}
-		if prev, ok := current[n.ID]; ok && prev.hasParent {
+		if prev, ok := current[n.ID]; ok {
 			childCount[prev.parent]--
 		}
-		if n.HasParent {
-			childCount[n.Parent]++
-		}
-		current[n.ID] = placement{parent: n.Parent, hasParent: n.HasParent, fi: n.FI, lamport: op.Lamport, peer: op.Peer}
+		childCount[parent]++
+		current[n.ID] = treePlace{parent: parent, fi: n.FI, lamport: op.Lamport, peer: op.Peer, counter: op.Counter}
 	}
 
 	type child struct {
 		id string
-		placement
+		treePlace
 	}
 	childrenOf := map[string][]child{}
 	for id, p := range current {
-		key := ""
-		if p.hasParent {
-			key = p.parent
+		if p.parent != deletedTreeRoot {
+			childrenOf[p.parent] = append(childrenOf[p.parent], child{id, p})
 		}
-		childrenOf[key] = append(childrenOf[key], child{id, p})
 	}
 
 	// The walk starts at the root. A deleted node hangs under deletedTreeRoot,
-	// which is never reached from the root, so it disappears together with its
-	// subtree, as it does in loro's toJSON. visited is defence in depth: with one
+	// whose children are not kept, so it disappears together with its subtree,
+	// as it does in loro's toJSON, and does not show up under a node of that
+	// name either. visited is defence in depth: with one
 	// parent per node and cycle-closing moves skipped, no node can be reached
 	// twice, and if that ever stops being true this ends the walk rather than
 	// the process.
 	visited := map[string]bool{}
 	var build func(parent string) []any
 	build = func(parent string) []any {
-		kids := append([]child{}, childrenOf[parent]...)
 		// Fractional index first; fiHex renders two uppercase hex digits per
 		// byte, so comparing the strings compares the bytes. Ties, which happen
 		// whenever two peers insert into the same gap without seeing each other,
-		// go to the numeric (lamport, peer) of the placing move. The id string is
-		// not a substitute: "0@10" sorts before "0@2".
-		sort.SliceStable(kids, func(i, j int) bool {
-			a, b := kids[i], kids[j]
-			if a.fi != b.fi {
-				return a.fi < b.fi
-			}
-			if a.lamport != b.lamport {
-				return a.lamport < b.lamport
-			}
-			return a.peer < b.peer
-		})
+		// go to the numeric (lamport, peer) of the placing move, as loro orders
+		// them by the idlp of the last effective move. The id string is not a
+		// substitute: "0@10" sorts before "0@2".
+		kids := childrenOf[parent]
+		slices.SortFunc(kids, func(a, b child) int { return a.compare(b.treePlace) })
 		out := make([]any, 0, len(kids))
 		for _, k := range kids {
 			if visited[k.id] {
@@ -405,7 +392,7 @@ func buildTree(ops []Op, meta func(id string, node map[string]any)) ([]any, erro
 			}
 			visited[k.id] = true
 			var parentVal any
-			if k.hasParent {
+			if k.parent != "" {
 				parentVal = k.parent
 			}
 			node := map[string]any{

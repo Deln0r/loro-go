@@ -2,6 +2,17 @@
 
 All notable changes to loro-go. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-23
+
+Fixes for hostile updates, found by the nightly fuzzing of `Document.Import`. A document edited only through loro's or loro-go's own API never holds the ops they concern. Whoever imports updates from peers they do not trust should upgrade.
+
+### Fixed
+
+- `Tree.Create` and `Tree.CreateAt` panicked when an imported op had already moved a node under the id the new node was to get. The create now moves that node to the place and gives it the fractional indexes loro does; under itself or a node below it, the create is an error, as in loro.
+- A tree node named like the parent loro keeps deleted nodes under (`2147483647@18446744073709551615`) could send the cycle check round in circles until its step limit, so that `MergeState` and `Document.JSON` returned an error for a history loro reads. A parent of that name is now always where deleted nodes go, and creating a node under it is an error.
+- `Document.Import` accepted a MovableList `move` or `set` of an element that no insert made, or that its author had not seen, and the document could then export updates that another `Document` refused. Such an import is now refused, as loro refuses it.
+- Tree siblings placed by ops of one peer that share a lamport have one order everywhere, by counter, so a handle finds each of them.
+
 ## [1.0.0] - 2026-10-28
 
 The first stable release. loro-go is now a full Loro peer: it imports what `loro-crdt` exports, edits every kind of container, and exports updates that `loro-crdt` imports, with the bytes `loro-crdt` 1.17.1 writes for the same edits.
@@ -44,5 +55,6 @@ First public release.
 - CRDT state for Map, List, Text, MovableList and Tree; concurrent and multi-peer merge.
 - Build documents in Go and export bytes that `loro-crdt` imports.
 
+[1.0.1]: https://github.com/Deln0r/loro-go/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/Deln0r/loro-go/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/Deln0r/loro-go/releases/tag/v0.1.0
